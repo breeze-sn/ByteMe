@@ -147,6 +147,7 @@ export default function App() {
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
   const frameRef = useRef(0);
+  const lastFrameTimeRef = useRef(0);
   const isProcessingRef = useRef(false);
   const cameraActiveRef = useRef(false);
   const cameraSessionRef = useRef(0);
@@ -161,6 +162,7 @@ export default function App() {
   const releaseCamera = () => {
     cameraActiveRef.current = false;
     cameraSessionRef.current += 1;
+    lastFrameTimeRef.current = 0;
 
     if (frameRef.current) {
       cancelAnimationFrame(frameRef.current);
@@ -305,6 +307,15 @@ export default function App() {
     if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) {
       return;
     }
+
+    // Run expensive TensorFlow inference at a sustainable rate instead of every display frame.
+    const now = performance.now();
+    const frameInterval = 1000 / 15;
+    if (now - lastFrameTimeRef.current < frameInterval) {
+      frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
+      return;
+    }
+    lastFrameTimeRef.current = now;
 
     const video = videoRef.current;
     const canvas = canvasRef.current;
