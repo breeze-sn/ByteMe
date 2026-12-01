@@ -63,7 +63,13 @@ a {
   height: 100%;
 }
 
-.camera-source,
+.camera-source {
+  /* Keep the video element rendered: some browsers throttle or suspend display:none video. */
+  display: block;
+  opacity: 0;
+  pointer-events: none;
+}
+
 .camera-canvas {
   display: none;
 }
