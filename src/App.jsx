@@ -148,6 +148,9 @@ export default function App() {
   const streamRef = useRef(null);
   const frameRef = useRef(0);
   const lastFrameTimeRef = useRef(0);
+  const detectionFrameRef = useRef(0);
+  const cachedFacePolygonsRef = useRef([]);
+  const cachedHandPolygonsRef = useRef([]);
   const isProcessingRef = useRef(false);
   const cameraActiveRef = useRef(false);
   const cameraSessionRef = useRef(0);
@@ -163,6 +166,9 @@ export default function App() {
     cameraActiveRef.current = false;
     cameraSessionRef.current += 1;
     lastFrameTimeRef.current = 0;
+    detectionFrameRef.current = 0;
+    cachedFacePolygonsRef.current = [];
+    cachedHandPolygonsRef.current = [];
 
     if (frameRef.current) {
       cancelAnimationFrame(frameRef.current);
@@ -304,24 +310,10 @@ export default function App() {
   };
 
   const renderAsciiFrame = async (sessionId = cameraSessionRef.current) => {
-    if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) {
-      return;
-    }
-
-    // Run expensive TensorFlow inference at a sustainable rate instead of every display frame.
-    const now = performance.now();
-    const frameInterval = 1000 / 15;
-    if (now - lastFrameTimeRef.current < frameInterval) {
-      frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
-      return;
-    }
-    lastFrameTimeRef.current = now;
+    if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) return;
 
     const video = videoRef.current;
     const canvas = canvasRef.current;
-    const faceDetector = faceDetectorRef.current;
-    const handDetector = handDetectorRef.current;
-
     if (!video || !canvas || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
       frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
       return;
@@ -332,106 +324,96 @@ export default function App() {
       return;
     }
 
-    isProcessingRef.current = true;
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-
-    if (!context) {
-      isProcessingRef.current = false;
+    // Keep inference and pixel work bounded; full-resolution processing can block mobile browsers.
+    const now = performance.now();
+    if (now - lastFrameTimeRef.current < 100) {
       frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
       return;
     }
-
-    const targetColumns = TARGET_COLUMNS;
-
-    if (canvas.width !== video.videoWidth || canvas.height !== video.videoHeight) {
-      canvas.width = video.videoWidth;
-      canvas.height = video.videoHeight;
-    }
-
-    context.drawImage(video, 0, 0);
-    const fullPixelData = context.getImageData(0, 0, video.videoWidth, video.videoHeight).data;
+    lastFrameTimeRef.current = now;
+    isProcessingRef.current = true;
 
     try {
-      const facePolygons = [];
-      const handPolygons = [];
+      const processingWidth = Math.min(video.videoWidth, 480);
+      const processingHeight = Math.max(1, Math.round(processingWidth * video.videoHeight / video.videoWidth));
+      if (canvas.width !== processingWidth || canvas.height !== processingHeight) {
+        canvas.width = processingWidth;
+        canvas.height = processingHeight;
+      }
 
-      const videoWidth = video.videoWidth;
-      const videoHeight = video.videoHeight;
-      const aspectRatio = videoHeight / videoWidth;
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) return;
 
-      if (faceDetector) {
-        const faces = await faceDetector.estimateFaces(video, {
-          flipHorizontal: false,
-        });
+      context.drawImage(video, 0, 0, processingWidth, processingHeight);
+      const fullPixelData = context.getImageData(0, 0, processingWidth, processingHeight).data;
 
-        for (const face of faces) {
-          const faceRegion = createRegionFromDetection(face, videoWidth, videoHeight, 0.85);
+      // Run the two AI detectors only periodically and reuse their latest regions between runs.
+      detectionFrameRef.current += 1;
+      if (detectionFrameRef.current % 4 === 1) {
+        const facePolygons = [];
+        const handPolygons = [];
+        const faceDetector = faceDetectorRef.current;
+        const handDetector = handDetectorRef.current;
 
-          if (faceRegion) {
-            facePolygons.push(faceRegion);
+        if (faceDetector) {
+          const faces = await faceDetector.estimateFaces(canvas, { flipHorizontal: false });
+          for (const face of faces) {
+            const region = createRegionFromDetection(face, processingWidth, processingHeight, 0.85);
+            if (region) facePolygons.push(region);
           }
         }
-      }
 
-      if (handDetector) {
-        const hands = await handDetector.estimateHands(video);
-
-        for (const hand of hands) {
-          const handRegion = createRegionFromDetection(hand, videoWidth, videoHeight, 0.7);
-
-          if (handRegion) {
-            handPolygons.push(handRegion);
+        if (handDetector) {
+          const hands = await handDetector.estimateHands(canvas);
+          for (const hand of hands) {
+            const region = createRegionFromDetection(hand, processingWidth, processingHeight, 0.7);
+            if (region) handPolygons.push(region);
           }
         }
-      }
-      
-      if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) {
-        return;
+
+        cachedFacePolygonsRef.current = facePolygons;
+        cachedHandPolygonsRef.current = handPolygons;
       }
 
+      if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) return;
+
+      const facePolygons = cachedFacePolygonsRef.current;
+      const handPolygons = cachedHandPolygonsRef.current;
       const hasDetections = facePolygons.length > 0 || handPolygons.length > 0;
-
-      // Calculate rows based on fixed columns and camera aspect ratio
-      const targetRows = Math.round(targetColumns * aspectRatio * 0.5);
-
+      const targetColumns = 160;
+      const aspectRatio = processingHeight / processingWidth;
+      const targetRows = Math.max(1, Math.round(targetColumns * aspectRatio * 0.5));
       let ascii = "";
-      let personPixelCount = 0;
 
       for (let row = 0; row < targetRows; row += 1) {
         let line = "";
+        const videoRow = Math.min(processingHeight - 1, Math.floor((row / targetRows) * processingHeight));
 
         for (let col = 0; col < targetColumns; col += 1) {
           const mirroredCol = targetColumns - 1 - col;
-          const videoRow = Math.floor((row / targetRows) * videoHeight);
-          const videoCol = Math.floor((mirroredCol / targetColumns) * videoWidth);
-          const videoIndex = videoRow * videoWidth + videoCol;
-
+          const videoCol = Math.min(processingWidth - 1, Math.floor((mirroredCol / targetColumns) * processingWidth));
           const isFacePixel = facePolygons.some((polygon) => isPointInPolygon(videoCol, videoRow, polygon));
           const isHandPixel = handPolygons.some((polygon) => isPointInPolygon(videoCol, videoRow, polygon));
-          // If detection is unavailable or temporarily loses the subject, keep the camera useful
-          // by rendering the full frame instead of showing a blank screen.
           const isHumanPixel = !hasDetections || isFacePixel || isHandPixel;
-
-          if (isHumanPixel) personPixelCount += 1;
 
           if (!isHumanPixel) {
             line += " ";
-          } else {
-            const pixelIndex = videoIndex * 4;
-            const red = fullPixelData[pixelIndex];
-            const green = fullPixelData[pixelIndex + 1];
-            const blue = fullPixelData[pixelIndex + 2];
-            const brightness = (red * 0.299 + green * 0.587 + blue * 0.114) / 255;
-            const paletteIndex = Math.min(
-              ASCII_PALETTE.length - 1,
-              Math.floor((1 - brightness) * (ASCII_PALETTE.length - 1)),
-            );
-
-            line += ASCII_PALETTE[paletteIndex];
+            continue;
           }
+
+          const pixelIndex = (videoRow * processingWidth + videoCol) * 4;
+          const red = fullPixelData[pixelIndex];
+          const green = fullPixelData[pixelIndex + 1];
+          const blue = fullPixelData[pixelIndex + 2];
+          const brightness = (red * 0.299 + green * 0.587 + blue * 0.114) / 255;
+          const paletteIndex = Math.min(
+            ASCII_PALETTE.length - 1,
+            Math.floor((1 - brightness) * (ASCII_PALETTE.length - 1)),
+          );
+          line += ASCII_PALETTE[paletteIndex];
         }
 
-        ascii += `${line}\n`;
+        ascii += line + "\n";
       }
 
       if (ascii.trim()) {
@@ -441,12 +423,14 @@ export default function App() {
         setAsciiArt(lastAsciiRef.current);
       }
     } catch (error) {
-      console.error("Segmentation error:", error);
+      console.error("Camera frame processing failed:", error);
     } finally {
       isProcessingRef.current = false;
+      // Always schedule the next frame, including after a failed draw/inference call.
+      if (cameraActiveRef.current && sessionId === cameraSessionRef.current) {
+        frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
+      }
     }
-
-    frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
   };
 
   const startCamera = async () => {
