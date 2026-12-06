@@ -349,7 +349,7 @@ export default function App() {
           const paletteIndex = Math.min(ASCII_PALETTE.length - 1, Math.floor((1 - brightness) * (ASCII_PALETTE.length - 1)));
           line += ASCII_PALETTE[paletteIndex];
         }
-        ascii += line + "\\n";
+        ascii += line + "\n";
       }
 
       if (cameraActiveRef.current && sessionId === cameraSessionRef.current && ascii.trim()) {
