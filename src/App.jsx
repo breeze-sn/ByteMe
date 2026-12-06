@@ -1,10 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import * as tf from "@tensorflow/tfjs";
-import * as faceLandmarksDetection from "@tensorflow-models/face-landmarks-detection";
-import * as handPoseDetection from "@tensorflow-models/hand-pose-detection";
 
 const ASCII_PALETTE = "@%#*+=-:.,";
-const TARGET_COLUMNS = 200;
+const TARGET_COLUMNS = 80;
 
 const clamp = (value, minimum, maximum) => Math.min(maximum, Math.max(minimum, value));
 
@@ -148,15 +145,10 @@ export default function App() {
   const streamRef = useRef(null);
   const frameRef = useRef(0);
   const lastFrameTimeRef = useRef(0);
-  const detectionFrameRef = useRef(0);
-  const cachedFacePolygonsRef = useRef([]);
-  const cachedHandPolygonsRef = useRef([]);
   const isProcessingRef = useRef(false);
   const cameraActiveRef = useRef(false);
   const cameraSessionRef = useRef(0);
   const isCameraStartingRef = useRef(false);
-  const faceDetectorRef = useRef(null);
-  const handDetectorRef = useRef(null);
   const lastAsciiRef = useRef("");
   const [cameraState, setCameraState] = useState("idle");
   const [cameraError, setCameraError] = useState("");
@@ -166,9 +158,6 @@ export default function App() {
     cameraActiveRef.current = false;
     cameraSessionRef.current += 1;
     lastFrameTimeRef.current = 0;
-    detectionFrameRef.current = 0;
-    cachedFacePolygonsRef.current = [];
-    cachedHandPolygonsRef.current = [];
 
     if (frameRef.current) {
       cancelAnimationFrame(frameRef.current);
@@ -309,127 +298,70 @@ export default function App() {
     }, "image/png");
   };
 
-  const renderAsciiFrame = async (sessionId = cameraSessionRef.current) => {
+  const renderAsciiFrame = (sessionId = cameraSessionRef.current) => {
     if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) return;
 
     const video = videoRef.current;
     const canvas = canvasRef.current;
+
     if (!video || !canvas || video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
       frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
       return;
     }
 
-    if (isProcessingRef.current) {
-      frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
-      return;
-    }
-
-    // Keep inference and pixel work bounded; full-resolution processing can block mobile browsers.
+    // A deliberately lightweight renderer: no per-frame AI inference or full-resolution pixel reads.
     const now = performance.now();
-    if (now - lastFrameTimeRef.current < 100) {
+    if (now - lastFrameTimeRef.current < 250) {
       frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
       return;
     }
     lastFrameTimeRef.current = now;
-    isProcessingRef.current = true;
+
+    const processingWidth = Math.min(video.videoWidth, 320);
+    const processingHeight = Math.max(1, Math.round(processingWidth * video.videoHeight / video.videoWidth));
+    if (canvas.width !== processingWidth || canvas.height !== processingHeight) {
+      canvas.width = processingWidth;
+      canvas.height = processingHeight;
+    }
+
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) {
+      frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
+      return;
+    }
 
     try {
-      const processingWidth = Math.min(video.videoWidth, 480);
-      const processingHeight = Math.max(1, Math.round(processingWidth * video.videoHeight / video.videoWidth));
-      if (canvas.width !== processingWidth || canvas.height !== processingHeight) {
-        canvas.width = processingWidth;
-        canvas.height = processingHeight;
-      }
-
-      const context = canvas.getContext("2d", { willReadFrequently: true });
-      if (!context) return;
-
       context.drawImage(video, 0, 0, processingWidth, processingHeight);
-      const fullPixelData = context.getImageData(0, 0, processingWidth, processingHeight).data;
-
-      // Run the two AI detectors only periodically and reuse their latest regions between runs.
-      detectionFrameRef.current += 1;
-      if (detectionFrameRef.current % 4 === 1) {
-        const facePolygons = [];
-        const handPolygons = [];
-        const faceDetector = faceDetectorRef.current;
-        const handDetector = handDetectorRef.current;
-
-        if (faceDetector) {
-          const faces = await faceDetector.estimateFaces(canvas, { flipHorizontal: false });
-          for (const face of faces) {
-            const region = createRegionFromDetection(face, processingWidth, processingHeight, 0.85);
-            if (region) facePolygons.push(region);
-          }
-        }
-
-        if (handDetector) {
-          const hands = await handDetector.estimateHands(canvas);
-          for (const hand of hands) {
-            const region = createRegionFromDetection(hand, processingWidth, processingHeight, 0.7);
-            if (region) handPolygons.push(region);
-          }
-        }
-
-        cachedFacePolygonsRef.current = facePolygons;
-        cachedHandPolygonsRef.current = handPolygons;
-      }
-
-      if (!cameraActiveRef.current || sessionId !== cameraSessionRef.current) return;
-
-      const facePolygons = cachedFacePolygonsRef.current;
-      const handPolygons = cachedHandPolygonsRef.current;
-      const hasDetections = facePolygons.length > 0 || handPolygons.length > 0;
-      const targetColumns = 160;
-      const aspectRatio = processingHeight / processingWidth;
-      const targetRows = Math.max(1, Math.round(targetColumns * aspectRatio * 0.5));
+      const pixels = context.getImageData(0, 0, processingWidth, processingHeight).data;
+      const columns = TARGET_COLUMNS;
+      const rows = Math.max(1, Math.round(columns * processingHeight / processingWidth * 0.5));
+      const cellWidth = processingWidth / columns;
+      const cellHeight = processingHeight / rows;
       let ascii = "";
 
-      for (let row = 0; row < targetRows; row += 1) {
+      for (let row = 0; row < rows; row += 1) {
         let line = "";
-        const videoRow = Math.min(processingHeight - 1, Math.floor((row / targetRows) * processingHeight));
-
-        for (let col = 0; col < targetColumns; col += 1) {
-          const mirroredCol = targetColumns - 1 - col;
-          const videoCol = Math.min(processingWidth - 1, Math.floor((mirroredCol / targetColumns) * processingWidth));
-          const isFacePixel = facePolygons.some((polygon) => isPointInPolygon(videoCol, videoRow, polygon));
-          const isHandPixel = handPolygons.some((polygon) => isPointInPolygon(videoCol, videoRow, polygon));
-          const isHumanPixel = !hasDetections || isFacePixel || isHandPixel;
-
-          if (!isHumanPixel) {
-            line += " ";
-            continue;
-          }
-
-          const pixelIndex = (videoRow * processingWidth + videoCol) * 4;
-          const red = fullPixelData[pixelIndex];
-          const green = fullPixelData[pixelIndex + 1];
-          const blue = fullPixelData[pixelIndex + 2];
-          const brightness = (red * 0.299 + green * 0.587 + blue * 0.114) / 255;
-          const paletteIndex = Math.min(
-            ASCII_PALETTE.length - 1,
-            Math.floor((1 - brightness) * (ASCII_PALETTE.length - 1)),
-          );
+        const y = Math.min(processingHeight - 1, Math.floor((row + 0.5) * cellHeight));
+        for (let col = 0; col < columns; col += 1) {
+          const x = Math.min(processingWidth - 1, Math.floor((columns - col - 0.5) * cellWidth));
+          const index = (y * processingWidth + x) * 4;
+          const brightness = (pixels[index] * 0.299 + pixels[index + 1] * 0.587 + pixels[index + 2] * 0.114) / 255;
+          const paletteIndex = Math.min(ASCII_PALETTE.length - 1, Math.floor((1 - brightness) * (ASCII_PALETTE.length - 1)));
           line += ASCII_PALETTE[paletteIndex];
         }
-
-        ascii += line + "\n";
+        ascii += line + "\\n";
       }
 
-      if (ascii.trim()) {
+      if (cameraActiveRef.current && sessionId === cameraSessionRef.current && ascii.trim()) {
         lastAsciiRef.current = ascii;
         setAsciiArt(ascii);
-      } else if (lastAsciiRef.current) {
-        setAsciiArt(lastAsciiRef.current);
       }
     } catch (error) {
-      console.error("Camera frame processing failed:", error);
-    } finally {
-      isProcessingRef.current = false;
-      // Always schedule the next frame, including after a failed draw/inference call.
-      if (cameraActiveRef.current && sessionId === cameraSessionRef.current) {
-        frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
-      }
+      console.error("Camera frame rendering failed:", error);
+    }
+
+    if (cameraActiveRef.current && sessionId === cameraSessionRef.current) {
+      frameRef.current = requestAnimationFrame(() => renderAsciiFrame(sessionId));
     }
   };
 
@@ -457,8 +389,9 @@ export default function App() {
         audio: false,
         video: {
           facingMode: { ideal: "user" },
-          width: { ideal: 1280 },
-          height: { ideal: 720 },
+          width: { ideal: 640, max: 640 },
+          height: { ideal: 480, max: 480 },
+          frameRate: { ideal: 15, max: 24 },
         },
       });
 
@@ -473,6 +406,7 @@ export default function App() {
       await video.play();
 
       cameraActiveRef.current = true;
+      lastFrameTimeRef.current = 0;
       setCameraState("live");
       setCameraError("");
       setAsciiArt("Camera connected. Preparing your ASCII portrait...");
@@ -501,80 +435,9 @@ export default function App() {
   };
 
   useEffect(() => {
-    let cancelled = false;
-
-    const loadModels = async () => {
-      try {
-        try {
-          const webglAvailable = await tf.setBackend("webgl");
-          if (!webglAvailable) {
-            await tf.setBackend("cpu");
-          }
-        } catch {
-          await tf.setBackend("cpu");
-        }
-
-        await tf.ready();
-
-        const [faceResult, handResult] = await Promise.allSettled([
-          faceLandmarksDetection.createDetector(
-            faceLandmarksDetection.SupportedModels.MediaPipeFaceMesh,
-            {
-              runtime: "tfjs",
-              refineLandmarks: true,
-            },
-          ),
-          handPoseDetection.createDetector(
-            handPoseDetection.SupportedModels.MediaPipeHands,
-            {
-              runtime: "tfjs",
-              modelType: "full",
-            },
-          ),
-        ]);
-
-        if (cancelled) {
-          if (faceResult.status === "fulfilled") faceResult.value?.dispose?.();
-          if (handResult.status === "fulfilled") handResult.value?.dispose?.();
-          return;
-        }
-
-        if (faceResult.status === "fulfilled") {
-          faceDetectorRef.current = faceResult.value;
-          console.log("Face detector loaded successfully");
-        } else {
-          console.error("Failed to load face detector:", faceResult.reason);
-        }
-
-        if (handResult.status === "fulfilled") {
-          handDetectorRef.current = handResult.value;
-          console.log("Hand detector loaded successfully");
-        } else {
-          console.error("Failed to load hand detector:", handResult.reason);
-        }
-
-        if (faceDetectorRef.current || handDetectorRef.current) {
-          setAsciiArt("AI models ready. Click START CAMERA to begin.");
-        } else {
-          setAsciiArt("AI detection is unavailable. The camera can still render a full-frame ASCII image.");
-        }
-      } catch (error) {
-        console.error("Failed to initialize camera models:", error);
-        if (!cancelled) {
-          setAsciiArt("AI models could not load. The camera can still render a full-frame ASCII image.");
-        }
-      }
-    };
-
-    loadModels();
-
+    setAsciiArt("Ready. Click START CAMERA to begin.");
     return () => {
-      cancelled = true;
       releaseCamera();
-      faceDetectorRef.current?.dispose?.();
-      faceDetectorRef.current = null;
-      handDetectorRef.current?.dispose?.();
-      handDetectorRef.current = null;
     };
   }, []);
 
